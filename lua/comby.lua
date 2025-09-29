@@ -19,12 +19,43 @@ local function shell_escape(str)
 	return "'" .. string.gsub(str, "'", "'\\''") .. "'"
 end
 
-local function comby_preview(match, rewrite, content, filetype)
-	local ext = filetype or "txt"
+---@class CombyResult
+---@field uri string
+---@field rewritten_source string
+---@field in_place_substitutions InPlaceSubstitution[]
+---@field diff string
+
+---@class InPlaceSubstitution
+---@field range Range
+---@field replacement_content string
+---@field environment EnvironmentVariable[]
+
+---@class Range
+---@field start Offset
+---@field end Offset
+
+---@class Offset
+---@field offset number
+---@field line number
+---@field column number
+
+---@class EnvironmentVariable
+---@field variable string
+---@field value string
+---@field range Range
+
+---@param match string
+---@param rewrite string
+---@return CombyResult
+local function comby_preview(match, rewrite, content)
 	local escaped_match = shell_escape(match)
 	local escaped_rewrite = shell_escape(rewrite)
-	local command = string.format("comby %s %s .%s -stdin -stdout", escaped_match, escaped_rewrite, ext)
+	local command = string.format("comby %s %s -stdin -json-lines", escaped_match, escaped_rewrite)
 	local result = vim.fn.system(command, content)
+	-- __AUTO_GENERATED_PRINT_VAR_START__
+	print([==[comby_preview result:]==], vim.inspect(result)) -- __AUTO_GENERATED_PRINT_VAR_END__
+
+	-- comby_preview result: "{\"uri\":null,\"rewritten_source\":\"\\twindow.open_dual({\\n\\t\\tleft_text = selected_text,\\n\\t\\tright_text = selected_text,\\n\\t\\tfiletype = filetype,\\n\\t\\ton_accept = on_accept,\\n\\t\\ton_change = on_change,\\n\\t})-\",\"in_place_substitutions\":[{\"range\":{\"start\":{\"offset\":0,\"line\":-1,\"column\":-1},\"end\":{\"offset\":156,\"line\":-1,\"column\":-1}},\"replacement_content\":\"\\twindow.open_dual({\\n\\t\\tleft_text = selected_text,\\n\\t\\tright_text = selected_text,\\n\\t\\tfiletype = filetype,\\n\\t\\ton_accept = on_accept,\\n\\t\\ton_change = on_change,\\n\\t})-\",\"environment\":[]}],\"diff\":\"--- /dev/null\\n+++ /dev/null\\n@@ -4,4 +4,4 @@\\n \\t\\tfiletype = filetype,\\n \\t\\ton_accept = on_accept,\\n \\t\\ton_change = on_change,\\n-\\t})\\n\\\\ No newline at end of file\\n+\\t})-\\n\\\\ No newline at end of file\"}\n\nWARNING: the GENERIC matcher was used, because a language could not be inferred from the file extension(s). The GENERIC matcher may miss matches. See '-list' to set a matcher for a specific language and to remove this warning, or add -matcher .generic to suppress this warning.\n"
 
 	if result and result:match("no matches") then
 		vim.notify("Comby: No matches found.", vim.log.levels.INFO)
@@ -43,27 +74,9 @@ local function comby_preview(match, rewrite, content, filetype)
 		result = table.concat(filtered_lines, "\n")
 	end
 
-	return result
+	return vim.json.decode(result)
 end
 
-local function execute_comby(match, rewrite, file)
-	-- execute comby
-	local escaped_match = shell_escape(match)
-	local escaped_rewrite = shell_escape(rewrite)
-	local command = string.format("comby %s %s %s", escaped_match, escaped_rewrite, file)
-	local ok, result = pcall(vim.fn.system, command)
-
-	if not ok or (result and result:match("parse error")) then
-		vim.notify("Error executing comby: " .. tostring(result), vim.log.levels.ERROR)
-		return nil
-	end
-	if result and result:match("no matches") then
-		vim.notify("Comby: No matches found.", vim.log.levels.INFO)
-		return nil -- Not an error, but no changes were made.
-	end
-
-	return result
-end
 function M.setup(options)
 	M.options = with_defaults(options)
 
@@ -146,6 +159,13 @@ local function setExtmark(bufnr, start_line, end_line, new_content)
 	})
 end
 
+local function diff_to_text(diff)
+	local result = vim.fn.system("patch --output=-", diff)
+	-- __AUTO_GENERATED_PRINT_VAR_START__
+	print([==[diff_to_text result:]==], vim.inspect(result)) -- __AUTO_GENERATED_PRINT_VAR_END__
+	return result.stdout
+end
+
 -- Orchestrates the comby operation on a visual selection.
 function M.comby_range(firstline, lastline)
 	local bufnr = vim.api.nvim_get_current_buf()
@@ -182,7 +202,9 @@ function M.comby_range(firstline, lastline)
 	end
 
 	local function on_change(left_text, right_text)
-		local new_content = comby_preview(left_text, right_text, selected_text, filetype)
+		local comby_result = comby_preview(left_text, right_text, selected_text, filetype)
+		local new_content = diff_to_text(comby_result.diff)
+
 		if not new_content then
 			virt_replace.clear(bufnr)
 			return
