@@ -67,7 +67,7 @@ function M.replace(buf, start_line_0, end_line_0, start_col_0, repl_lines, opts)
 	-- 2. Add virtual lines for new lines that extend beyond the original range
 	if num_new_lines > num_old_lines then
 		local extra_lines = {}
-		for i = num_old_lines -1, num_new_lines do
+		for i = num_old_lines - 1, num_new_lines do
 			table.insert(extra_lines, { { repl_lines[i], opts.hl or "Normal" } })
 		end
 		-- Anchor to the last line of the original range to add lines below it.

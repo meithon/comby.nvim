@@ -1,13 +1,10 @@
--- lua/my/dualfloat.lua
--- 2つのフローティングウィンドウで編集し、<C-s>で「完了」してテキストを取得できます。
--- :DualFloatOpen / :DualFloatClose / :DualFloatGrab {left|right}
--- Tab で左右のフォーカス切替、Esc でそのフロートだけ閉じる。
-
+-- lua/comby/window.lua
+-- 3つのフローティングウィンドウ（match, rewrite, preview）を管理します。
 local M = {}
-M._wins = {} -- {left=winid, right=winid, order={...}}
-M._bufs = {} -- {left=bufid, right=bufid}
+M._wins = {} -- {match=winid, rewrite=winid, preview=winid, order={...}}
+M._bufs = {} -- {match=bufid, rewrite=bufid, preview=bufid}
 M._origin = nil -- {buf, lnum, col} 開いた時の元位置
-M._on_accept = nil -- function(side, text, lines) ユーザ任意
+M._on_accept = nil -- function(match_text: string, rewrite_text: string)
 
 local function split_lines(text)
 	return vim.split(text, "\n", { plain = true, trimempty = false })
@@ -24,35 +21,12 @@ local function close_if_valid(win)
 	end
 end
 
-local function side_of_win(win)
-	if not win then
-		return nil
-	end
-	if M._wins.left == win then
-		return "left"
-	end
-	if M._wins.right == win then
-		return "right"
-	end
-	return nil
-end
-
 local function read_buf(buf)
 	if not (buf and vim.api.nvim_buf_is_valid(buf)) then
 		return "", {}
 	end
 	local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
 	return table.concat(lines, "\n"), lines
-end
-
-local function cursor_screenpos()
-	local pos = vim.fn.getpos(".") -- {bufnum, lnum, col, off}
-	local lnum, col = pos[2], pos[3]
-	local sp = vim.fn.screenpos(0, lnum, math.max(1, col))
-	if sp.row == 0 then
-		sp = vim.fn.screenpos(0, lnum, math.max(1, col + 1))
-	end
-	return sp.row, sp.col
 end
 
 local function make_float(buf, cfg)
@@ -68,36 +42,28 @@ local function make_float(buf, cfg)
 	)
 end
 
--- ========= public: read/grab/accept =========
----@param side "left" | "right"
+-- ========= public: read/update/close/focus =========
+---@param name "match" | "rewrite"
 ---@return string, string[]
-function M.read(side) -- returns text, lines
-	local buf = side == "left" and M._bufs.left or M._bufs.right
+function M.read(name) -- returns text, lines
+	local buf = M._bufs[name]
 	return read_buf(buf)
 end
 
-function M.read_current_float() -- returns side, text, lines
-	local win = vim.api.nvim_get_current_win()
-	local side = side_of_win(win)
-	if not side then
-		return nil, "", {}
-	end
-	local text, lines = M.read(side)
-	return side, text, lines
+function M.update_preview(text)
+	vim.schedule(function()
+		local buf = M._bufs.preview
+		if buf and vim.api.nvim_buf_is_valid(buf) then
+			local lines = split_lines(text)
+			vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+		end
+	end)
 end
 
-function M.update(side, text)
-	local buf = side == "left" and M._bufs.left or M._bufs.right
-	if buf and vim.api.nvim_buf_is_valid(buf) then
-		local lines = split_lines(text)
-		vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
-	end
-end
-
--- ========= open/close/toggle =========
-function M.close_both()
-	close_if_valid(M._wins.left)
-	close_if_valid(M._wins.right)
+function M.close_all()
+	close_if_valid(M._wins.match)
+	close_if_valid(M._wins.rewrite)
+	close_if_valid(M._wins.preview)
 	M._wins = {}
 	M._bufs = {}
 	M._origin = nil
@@ -123,89 +89,134 @@ function M.toggle_focus()
 	end
 end
 
----@alias OnAccept fun(left_text: string, right_text: string): nil
----@alias OnChange fun(left_text: string, right_text: string): nil
+---@alias OnAccept fun(match_text: string, rewrite_text: string): nil
+---@alias OnChange fun(match_text: string, rewrite_text: string): nil
 
----@type fun(opts: { left_text: string, right_text?: string, filetype: string, on_accept: OnAccept, on_change?: OnChange })
-function M.open_dual(opts)
+---@type fun(opts: { match_text: string, rewrite_text?: string, filetype: string, on_accept: OnAccept, on_change?: OnChange })
+function M.open_interactive(opts)
 	opts = opts or {}
-	M.close_both()
+	M.close_all()
 	M._on_accept = opts.on_accept
 
 	local on_change = opts.on_change or function() end
 
-	-- 元位置を記録（必要なら on_accept で使用）
+	-- Store original position
 	do
 		local pos = vim.fn.getpos(".")
 		M._origin = { buf = vim.api.nvim_get_current_buf(), lnum = pos[2], col = pos[3] }
 	end
 
-	local row, col = cursor_screenpos()
 	local total_cols, total_lines = vim.o.columns, vim.o.lines
-	local width = math.min(math.floor(total_cols * 0.28), 80)
-	local height = math.min(12, total_lines - 4)
-	local top_row = math.max(1, row - math.floor(height / 2) - height)
-	local left_col = col - width - 2
-	local right_col = col + 1
-	local left_falls_off = left_col < 1
-	local right_falls_off = (right_col + width) > total_cols
+	local width = math.floor(total_cols * 0.45)
+	local height = math.floor(total_lines * 0.25)
+	local top_row = total_lines - height * 2 - 5
 
-	if left_falls_off and not right_falls_off then
-		left_col = math.max(1, col - math.floor(width / 2))
-		top_row = math.min(top_row, total_lines - height - 1)
-	elseif right_falls_off and not left_falls_off then
-		right_col = math.max(1, total_cols - width - 1)
-	elseif right_falls_off and left_falls_off then
-		left_col = math.max(1, col - width - 1)
-		right_col = math.min(total_cols - width - 1, col + 1)
-		top_row = math.max(1, math.min(top_row, total_lines - height - 1))
+	-- Create buffers
+	local buf_match = vim.api.nvim_create_buf(false, true)
+	local buf_rewrite = vim.api.nvim_create_buf(false, true)
+	local buf_preview = vim.api.nvim_create_buf(false, true)
+
+	for _, buf in pairs({ buf_match, buf_rewrite, buf_preview }) do
+		vim.api.nvim_buf_set_option(buf, "bufhidden", "wipe")
+		vim.api.nvim_buf_set_option(buf, "filetype", opts.filetype)
+	end
+	vim.api.nvim_buf_set_option(buf_preview, "readonly", true)
+
+	-- Set initial text
+	vim.api.nvim_buf_set_lines(buf_match, 0, -1, false, split_lines(opts.match_text or ""))
+	vim.api.nvim_buf_set_lines(buf_rewrite, 0, -1, false, split_lines(opts.rewrite_text or ""))
+
+	local prev_match_text = ""
+	local prev_rewrite_text = ""
+
+	-- Attach change listeners
+	-- local function on_lines_changed()
+	-- 	print("on_lines_changed")
+	-- 	local match_text, _ = read_buf(buf_match)
+	-- 	local rewrite_text, _ = read_buf(buf_rewrite)
+	--
+	-- 	print("rewrite_text", prev_rewrite_text)
+	--
+	-- 	if prev_match_text == prev_rewrite_text then
+	-- 		print("overwrite")
+	-- 		rewrite_text = match_text
+	-- 		if prev_rewrite_text ~= rewrite_text then
+	-- 			vim.schedule(function()
+	-- 				vim.api.nvim_buf_set_lines(buf_rewrite, 0, -1, false, split_lines(rewrite_text))
+	-- 			end)
+	-- 		end
+	-- 	end
+	--
+	-- 	prev_match_text = match_text
+	-- 	prev_rewrite_text = rewrite_text
+	--
+	-- 	on_change(match_text, rewrite_text)
+	-- end
+
+	local function on_match_lines_changed()
+		local match_text, _ = read_buf(buf_match)
+		local rewrite_text, _ = read_buf(buf_rewrite)
+
+		if prev_match_text == prev_rewrite_text then
+			print("overwrite")
+			rewrite_text = match_text
+			if prev_rewrite_text ~= rewrite_text then
+				vim.schedule(function()
+					vim.api.nvim_buf_set_lines(buf_rewrite, 0, -1, false, split_lines(rewrite_text))
+				end)
+			end
+		end
+
+		prev_match_text = match_text
+		prev_rewrite_text = rewrite_text
+
+		on_change(match_text, rewrite_text)
 	end
 
-	local bufl = vim.api.nvim_create_buf(false, true)
-	local bufr = vim.api.nvim_create_buf(false, true)
-	vim.api.nvim_buf_set_option(bufl, "bufhidden", "wipe")
-	vim.api.nvim_buf_set_option(bufr, "bufhidden", "wipe")
-	vim.api.nvim_buf_set_option(bufl, "filetype", opts.filetype)
-	vim.api.nvim_buf_set_option(bufr, "filetype", opts.filetype)
+	local function on_rewrite_lines_changed()
+		local match_text, _ = read_buf(buf_match)
+		local rewrite_text, _ = read_buf(buf_rewrite)
 
-	local left_lines = split_lines(opts.left_text or "")
-	local right_lines = split_lines(opts.right_text or "")
-	vim.api.nvim_buf_set_lines(bufl, 0, -1, false, left_lines)
-	vim.api.nvim_buf_set_lines(bufr, 0, -1, false, right_lines)
+		prev_match_text = match_text
+		prev_rewrite_text = rewrite_text
 
-	vim.api.nvim_buf_attach(bufl, false, {
-		on_lines = function()
-			local left_text, _ = read_buf(bufl)
-			local right_text, _ = read_buf(bufr)
-			on_change(left_text, right_text)
-		end,
-	})
-	vim.api.nvim_buf_attach(bufr, false, {
-		on_lines = function()
-			local left_text, _ = read_buf(bufl)
-			local right_text, _ = read_buf(bufr)
-			on_change(left_text, right_text)
-		end,
-	})
+		on_change(match_text, rewrite_text)
+	end
 
-	local left_win = make_float(bufl, {
+	vim.api.nvim_buf_attach(buf_match, false, { on_lines = on_match_lines_changed })
+	vim.api.nvim_buf_attach(buf_rewrite, false, { on_lines = on_rewrite_lines_changed })
+
+	-- Create windows
+	local win_match = make_float(buf_match, {
 		relative = "editor",
-		anchor = "NW",
-		row = top_row - 1,
-		col = left_col - 1,
+		anchor = "SW",
+		row = total_lines - height - 2,
+		col = 1,
 		width = width,
 		height = height,
+		title = "Match Template",
 	})
-	local right_win = make_float(bufr, {
+	local win_rewrite = make_float(buf_rewrite, {
 		relative = "editor",
-		anchor = "NW",
-		row = top_row - 1,
-		col = right_col - 1,
+		anchor = "SW",
+		row = total_lines - height - 2,
+		col = width + 3,
 		width = width,
 		height = height,
+		title = "Rewrite Template",
+	})
+	local win_preview = make_float(buf_preview, {
+		relative = "editor",
+		anchor = "NW",
+		row = 1,
+		col = 1,
+		width = total_cols - 2,
+		height = top_row - 2,
+		title = "Preview",
 	})
 
-	for _, w in ipairs({ left_win, right_win }) do
+	-- Configure windows
+	for _, w in ipairs({ win_match, win_rewrite, win_preview }) do
 		pcall(vim.api.nvim_set_option_value, "winblend", 10, { scope = "local", win = w })
 		pcall(vim.api.nvim_set_option_value, "number", false, { scope = "local", win = w })
 		pcall(vim.api.nvim_set_option_value, "relativenumber", false, { scope = "local", win = w })
@@ -214,28 +225,38 @@ function M.open_dual(opts)
 		pcall(vim.api.nvim_set_option_value, "signcolumn", "no", { scope = "local", win = w })
 
 		local buf = vim.api.nvim_win_get_buf(w)
-		-- Esc: このフロートだけ閉じる
-		vim.keymap.set("n", "<Esc>", function()
-			if vim.api.nvim_get_current_win() == w then
-				close_if_valid(w)
-			end
-		end, { buffer = buf, silent = true })
-		-- Tab: 左右トグル
+		vim.keymap.set("n", "<Esc>", M.close_all, { buffer = buf, silent = true })
 		vim.keymap.set("n", "<Tab>", M.toggle_focus, { buffer = buf, silent = true })
-		-- <C-s>: 「完了」= テキスト取得 + デフォルト(レジスタ) or ユーザコールバック、閉じる
 		vim.keymap.set("n", "q", function()
-local left_text, _ = M.read("left")
-			local right_text, _ = M.read("right")
-			M.close_both()
-			opts.on_accept(left_text, right_text)
+			local match_text, _ = M.read("match")
+			local rewrite_text, _ = M.read("rewrite")
+			M.close_all()
+			if M._on_accept then
+				M._on_accept(match_text, rewrite_text)
+			end
 		end, { buffer = buf, silent = true })
 	end
 
-	M._wins.left, M._wins.right = left_win, right_win
-	M._wins.order = { left_win, right_win }
-	M._bufs.left, M._bufs.right = bufl, bufr
+	M._wins = { match = win_match, rewrite = win_rewrite, preview = win_preview, order = { win_match, win_rewrite } }
+	M._bufs = { match = buf_match, rewrite = buf_rewrite, preview = buf_preview }
 
-	vim.api.nvim_set_current_win(right_win)
+	vim.api.nvim_set_current_win(win_rewrite)
+end
+
+function M.restore(match_text, rewrite_text)
+	vim.schedule(function()
+		local buf_match = M._bufs.match
+		if buf_match and vim.api.nvim_buf_is_valid(buf_match) then
+			local lines = split_lines(match_text)
+			vim.api.nvim_buf_set_lines(buf_match, 0, -1, false, lines)
+		end
+
+		local buf_rewrite = M._bufs.rewrite
+		if buf_rewrite and vim.api.nvim_buf_is_valid(buf_rewrite) then
+			local lines = split_lines(rewrite_text)
+			vim.api.nvim_buf_set_lines(buf_rewrite, 0, -1, false, lines)
+		end
+	end)
 end
 
 return M
