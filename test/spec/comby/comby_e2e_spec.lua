@@ -12,61 +12,51 @@ describe("comby.lua E2E", function()
   local comby
   local window_mock
 
-  -- Variables for manual monkey-patching of vim.fn.system
   local original_vim_fn_system
   local system_command_called
+  local system_content_passed
+  local open_interactive_args
 
   before_each(function()
-    -- Create a new empty buffer for each test
     vim.cmd("enew!")
 
-    -- Mock the window module dependency to avoid UI interaction
+    open_interactive_args = nil
     window_mock = {
-      open_dual = function(opts)
+      open_interactive = function(opts)
+        open_interactive_args = opts
+        opts.on_change("function hello_world()", "function goodbye_world()")
         opts.on_accept("function hello_world()", "function goodbye_world()")
+      end,
+      update_preview = function(text)
+        -- mock this function
       end,
     }
     package.loaded["comby.window"] = window_mock
-    spy.on(window_mock, "open_dual")
+    spy.on(window_mock, "open_interactive")
+    spy.on(window_mock, "update_preview")
 
-    -- Manually replace (monkey-patch) vim.fn.system
     original_vim_fn_system = vim.fn.system
     system_command_called = nil
-    vim.fn.system = function(command)
-      -- Record the command that was passed
+    system_content_passed = nil
+    vim.fn.system = function(command, content)
       system_command_called = command
+      system_content_passed = content
 
-      -- Simulate comby's behavior: find the temp file and write the result
-      local temp_file = string.match(command, " (/[^ ]+) -in-place$")
-      if not temp_file then
-        return "error: mock could not parse temp file from command: " .. command
-      end
-
-      local f = io.open(temp_file, "w")
-      if not f then
-        return "error: mock could not open temp file " .. temp_file
-      end
-      f:write("function goodbye_world()")
-      f:close()
-
-      return "1 files matched"
+      local comby_json_result = [[{"rewritten_source": "function goodbye_world()"}]]
+      return comby_json_result
     end
 
-    -- Load a fresh version of the module under test
     comby = require_fresh("comby")
     comby.setup({})
   end)
 
   after_each(function()
-    -- Restore original functions and clean up mocks
     vim.fn.system = original_vim_fn_system
-    -- spy.restore()
     package.loaded["comby.window"] = nil
     vim.cmd("bdelete! %")
   end)
 
   it("should replace buffer content correctly when comby_range is called", function()
-    -- 1. Setup: Set initial buffer content
     local initial_content = {
       "local function main()",
       "  print('hello')",
@@ -76,21 +66,19 @@ describe("comby.lua E2E", function()
     }
     vim.api.nvim_buf_set_lines(0, 0, -1, false, initial_content)
 
-    -- 2. Act: Call the function on the target line
     comby.comby_range(3, 3)
 
-    -- 3. Assert: Verify interactions and the final result
-    -- Assert that the window mock was called correctly
-    -- assert.spy(window_mock.open_dual).was.called()
-    -- local open_dual_args = window_mock.open_dual.calls[1].args[1]
-    -- assert.are.equal("function hello_world()", open_dual_args.left_text)
-    --
-    -- -- Assert that our manual spy for vim.fn.system was called
-    -- assert.is_not_nil(system_command_called)
-    -- assert.matches("'function hello_world()'", system_command_called, nil, true)
-    -- assert.matches("'function goodbye_world()'", system_command_called, nil, true)
+    assert.spy(window_mock.open_interactive).was.called()
+    assert.is_not_nil(open_interactive_args)
+    assert.are.equal("function hello_world()", open_interactive_args.match_text)
 
-    -- Assert that the buffer content was correctly updated
+    assert.spy(window_mock.update_preview).was.called_with("function goodbye_world()")
+
+    assert.is_not_nil(system_command_called)
+    assert.matches("'function hello_world()'", system_command_called, nil, true)
+    assert.matches("'function goodbye_world()'", system_command_called, nil, true)
+    assert.are.equal("function hello_world()", system_content_passed)
+
     local final_content = vim.api.nvim_buf_get_lines(0, 0, -1, false)
     local expected_content = {
       "local function main()",
